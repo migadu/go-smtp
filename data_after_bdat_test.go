@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // DATA may not be used in a transaction that BDAT owns. The reply is 503 "Bad

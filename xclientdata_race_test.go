@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // signallingXCLIENTSession accepts every XCLIENT. Its hook tells the test that the command is

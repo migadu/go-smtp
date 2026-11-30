@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // TestServer_OnTimeoutHookIdle verifies that OnTimeout is invoked exactly once

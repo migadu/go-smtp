@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/emersion/go-sasl"
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // The Backend implements SMTP server methods.

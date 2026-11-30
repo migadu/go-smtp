@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // A session is logged out once. Re-EHLO, STARTTLS and XCLIENT replace the session by logging

@@ -6,7 +6,7 @@ import (
 	"io"
 	"log"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // Backend that implements XCLIENT support
