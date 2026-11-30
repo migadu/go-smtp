@@ -325,6 +325,30 @@ func TestClientDataCloseTerminatorNotSent(t *testing.T) {
 	}
 }
 
+func TestClientDataCloseOpaqueTerminatorStallIsRetryable(t *testing.T) {
+	wire := &dataFlushTestWriter{}
+	client, started, err := NewClientStartTLSIfOfferedWithName(dataFlushTestConn(wire), nil, "localhost")
+	if err != nil || started {
+		t.Fatalf("client setup = %t, %v, want plaintext success", started, err)
+	}
+	t.Cleanup(func() { _ = client.Abort() })
+	data := startClientDataForTest(t, client)
+	if _, err := io.WriteString(data, "message"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	wire.failWith = errors.New("transport write stalled")
+	_, err = data.CloseWithResponse()
+	if !errors.Is(err, wire.failWith) || !errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("CloseWithResponse = %v, want %v matching ErrDataNotTerminated", err, wire.failWith)
+	}
+	if got, want := wire.attempts, []string{"\r\n."}; !reflect.DeepEqual(got, want) {
+		t.Errorf("transport write attempts = %q, want %q", got, want)
+	}
+}
+
 // A terminator write that reports an error after the bytes went out may
 // have reached the server, so it must not claim the message unterminated.
 func TestClientDataCloseLostTerminatorAckIsIndeterminate(t *testing.T) {
@@ -377,18 +401,21 @@ func startClientDataForFlushTest(t *testing.T, wire interface {
 	Reset()
 }) *DataCommand {
 	t.Helper()
-	conn := faker{struct {
+	client := NewClient(&sentCounter{Conn: dataFlushTestConn(wire)})
+	t.Cleanup(func() { _ = client.Abort() })
+	data := startClientDataForTest(t, client)
+	wire.Reset()
+	return data
+}
+
+func dataFlushTestConn(wire io.Writer) net.Conn {
+	return faker{struct {
 		io.Reader
 		io.Writer
 	}{
 		Reader: strings.NewReader("220 hello\r\n250 hello\r\n250 sender\r\n250 recipient\r\n354 send data\r\n250 stored\r\n"),
 		Writer: wire,
 	}}
-	client := NewClient(&sentCounter{Conn: conn})
-	t.Cleanup(func() { _ = client.Abort() })
-	data := startClientDataForTest(t, client)
-	wire.Reset()
-	return data
 }
 
 func startClientDataForTest(t *testing.T, client *Client) *DataCommand {

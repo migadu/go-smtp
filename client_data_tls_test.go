@@ -31,6 +31,13 @@ func (c *dataTLSWriteConn) Write(p []byte) (int, error) {
 	return n, c.writeErr
 }
 
+type dataTLSWriteObserver func([]byte)
+
+func (observe dataTLSWriteObserver) Write(p []byte) (int, error) {
+	observe(p)
+	return len(p), nil
+}
+
 func TestClientDataCloseTLSWriteError(t *testing.T) {
 	cert, err := tls.X509KeyPair(localhostCert, localhostKey)
 	if err != nil {
@@ -46,15 +53,19 @@ func TestClientDataCloseTLSWriteError(t *testing.T) {
 		decorateTLS       bool
 		nestedTLS         bool
 		writeThrough      bool
+		failAfterDot      bool
+		wantTerminator    string
 		wantNotTerminated bool
 	}{
-		{name: "external TLS with lost write acknowledgement", writeThrough: true},
-		{name: "decorated TLS with lost write acknowledgement", decorateTLS: true, writeThrough: true},
-		{name: "external TLS with no observable progress"},
-		{name: "STARTTLS with lost write acknowledgement", startTLS: true, writeThrough: true},
+		{name: "external TLS with lost final write acknowledgement", writeThrough: true, failAfterDot: true, wantTerminator: ".\r\n"},
+		{name: "external TLS with failed final write", failAfterDot: true, wantTerminator: "."},
+		{name: "decorated TLS with lost final write acknowledgement", decorateTLS: true, writeThrough: true, failAfterDot: true, wantTerminator: ".\r\n"},
+		{name: "decorated TLS with lost prefix write acknowledgement", decorateTLS: true, writeThrough: true, wantTerminator: ".", wantNotTerminated: true},
+		{name: "external TLS with zero transport progress", wantNotTerminated: true},
+		{name: "STARTTLS with lost write acknowledgement", startTLS: true, writeThrough: true, wantTerminator: ".\r\n"},
 		{name: "STARTTLS with zero transport progress", startTLS: true, wantNotTerminated: true},
-		{name: "STARTTLS inside TLS with lost write acknowledgement", startTLS: true, nestedTLS: true, writeThrough: true},
-		{name: "STARTTLS inside decorated TLS with lost write acknowledgement", startTLS: true, nestedTLS: true, decorateTLS: true, writeThrough: true},
+		{name: "STARTTLS inside TLS with lost final write acknowledgement", startTLS: true, nestedTLS: true, writeThrough: true, failAfterDot: true, wantTerminator: ".\r\n"},
+		{name: "STARTTLS inside decorated TLS with lost final write acknowledgement", startTLS: true, nestedTLS: true, decorateTLS: true, writeThrough: true, failAfterDot: true, wantTerminator: ".\r\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			local, peer := net.Pipe()
@@ -63,10 +74,6 @@ func TestClientDataCloseTLSWriteError(t *testing.T) {
 			if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			wantTerminator := ""
-			if test.writeThrough {
-				wantTerminator = ".\r\n"
-			}
 			peerDone := make(chan error, 1)
 			go func() {
 				defer peer.Close()
@@ -74,7 +81,7 @@ func TestClientDataCloseTLSWriteError(t *testing.T) {
 				if test.nestedTLS {
 					serverConn = tls.Server(serverConn, serverConfig)
 				}
-				peerDone <- receiveDataTLSWriteTest(serverConn, serverConfig, test.startTLS, wantTerminator)
+				peerDone <- receiveDataTLSWriteTest(serverConn, serverConfig, test.startTLS, test.wantTerminator)
 			}()
 
 			transport := &dataTLSWriteConn{Conn: local, writeThrough: test.writeThrough}
@@ -105,7 +112,17 @@ func TestClientDataCloseTLSWriteError(t *testing.T) {
 			if err := data.Flush(); err != nil {
 				t.Fatal(err)
 			}
-			transport.writeErr = writeErr
+			if test.failAfterDot {
+				// DebugWriter observes the dot after the transport accepts it,
+				// before the client attempts to send the final CRLF.
+				client.DebugWriter = dataTLSWriteObserver(func(p []byte) {
+					if string(p) == "." {
+						transport.writeErr = writeErr
+					}
+				})
+			} else {
+				transport.writeErr = writeErr
+			}
 			_, closeErr := data.CloseWithResponse()
 			_ = local.Close()
 			if err := <-peerDone; err != nil {
@@ -149,7 +166,8 @@ func receiveDataTLSWriteTest(conn net.Conn, config *tls.Config, startTLS bool, w
 		}
 	}
 	line, err := r.ReadString('\n')
-	if line != wantTerminator || (wantTerminator != "" && err != nil) || (wantTerminator == "" && !errors.Is(err, io.EOF)) {
+	complete := wantTerminator == ".\r\n"
+	if line != wantTerminator || (complete && err != nil) || (!complete && !errors.Is(err, io.EOF)) {
 		return fmt.Errorf("peer received %q, %v, want terminator %q", line, err, wantTerminator)
 	}
 	return nil
