@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/textproto"
+	"os"
 	"reflect"
 	"sort"
 	"strconv"
@@ -199,10 +200,17 @@ type dataNotTerminatedNetError struct {
 func (e *dataNotTerminatedNetError) Timeout() bool   { return e.netErr.Timeout() }
 func (e *dataNotTerminatedNetError) Temporary() bool { return e.netErr.Temporary() }
 
+type dataNotTerminatedTimeoutError struct{ dataNotTerminatedError }
+
+func (e *dataNotTerminatedTimeoutError) Timeout() bool { return os.IsTimeout(e.err) }
+
 func markDataNotTerminated(err error) error {
 	wrapped := dataNotTerminatedError{err: err}
 	if netErr, ok := err.(net.Error); ok {
 		return &dataNotTerminatedNetError{dataNotTerminatedError: wrapped, netErr: netErr}
+	}
+	if _, ok := err.(interface{ Timeout() bool }); ok || os.IsTimeout(err) {
+		return &dataNotTerminatedTimeoutError{dataNotTerminatedError: wrapped}
 	}
 	return &wrapped
 }
