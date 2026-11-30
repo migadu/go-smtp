@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/textproto"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,8 +47,7 @@ type Client struct {
 	quitMode quitMode // once QUIT is unsafe, it stays unsafe
 	dataOpen bool     // DATA stream not closed yet, so QUIT would land in the message
 
-	// sent tracks transport writes. It is nil for TLS connections whose
-	// underlying writes the client cannot observe.
+	// sent tracks raw transport writes when the client can observe them.
 	sent *sentCounter
 
 	// Time to wait for command responses (this includes 3xx reply to DATA).
@@ -126,9 +126,6 @@ func DialStartTLS(addr string, tlsConfig *tls.Config) (*Client, error) {
 
 // NewClient returns a new Client using an existing connection and host as a
 // server name to be used when authenticating.
-// Pass an existing TLS connection directly as a *tls.Conn so the client
-// can account for TLS writes that obscure transport progress. Other
-// connections must report transport progress in their Write byte count.
 func NewClient(conn net.Conn) *Client {
 	c := &Client{
 		localName: "localhost",
@@ -179,9 +176,8 @@ var ErrSTARTTLSUnsupported = errors.New("smtp: server doesn't support STARTTLS")
 // ErrDataNotTerminated matches (errors.Is) a DATA flush or close error when
 // the client can determine that no terminator bytes were sent. The server
 // cannot have accepted the message, so it is safe to send again.
-// A terminator write may fail after sending bytes, including through TLS
-// when the underlying writes cannot be observed. See NewClient for the
-// transport write count requirements.
+// If the client cannot observe the raw transport writes, an error while
+// writing the terminator leaves delivery indeterminate.
 var ErrDataNotTerminated = errors.New("smtp: DATA terminator not sent")
 
 // dataNotTerminatedError keeps the underlying error's message and chain.
@@ -292,6 +288,31 @@ func (s *sentCounter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// net.Pipe exposes its raw endpoints as net.Conn. Obtain their concrete type
+// from the constructor so a wrapper around a pipe does not qualify as raw.
+var pipeConnType = func() reflect.Type {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	return reflect.TypeOf(a)
+}()
+
+// rawSentCounter recognizes connections whose Write count reflects raw
+// transport progress. An arbitrary net.Conn can hide TLS or another layer
+// that reports no progress after sending bytes.
+func rawSentCounter(conn net.Conn) *sentCounter {
+	switch conn := conn.(type) {
+	case *sentCounter:
+		return conn
+	case *net.TCPConn, *net.UnixConn:
+		return &sentCounter{Conn: conn}
+	}
+	if reflect.TypeOf(conn) == pipeConnType {
+		return &sentCounter{Conn: conn}
+	}
+	return nil
+}
+
 // setConn sets the underlying network connection for the client.
 func (c *Client) setConn(conn net.Conn) {
 	c.conn = conn
@@ -309,8 +330,10 @@ func (c *Client) setConn(conn net.Conn) {
 	if tc, ok := conn.(*tls.Conn); ok {
 		c.sent, _ = tc.NetConn().(*sentCounter)
 	} else {
-		c.sent = &sentCounter{Conn: conn}
-		w = c.sent
+		c.sent = rawSentCounter(conn)
+		if c.sent != nil {
+			w = c.sent
+		}
 	}
 	w = io.MultiWriter(w, clientDebugWriter{c})
 
@@ -554,7 +577,11 @@ func (c *Client) startTLS(config *tls.Config) error {
 	if testHookStartTLS != nil {
 		testHookStartTLS(config)
 	}
-	c.setConn(tls.Client(&sentCounter{Conn: c.conn}, config))
+	transport := c.conn
+	if counter := rawSentCounter(transport); counter != nil {
+		transport = counter
+	}
+	c.setConn(tls.Client(transport, config))
 	c.didHello = false
 	return nil
 }

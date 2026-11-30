@@ -43,13 +43,18 @@ func TestClientDataCloseTLSWriteError(t *testing.T) {
 	for _, test := range []struct {
 		name              string
 		startTLS          bool
+		decorateTLS       bool
+		nestedTLS         bool
 		writeThrough      bool
 		wantNotTerminated bool
 	}{
 		{name: "external TLS with lost write acknowledgement", writeThrough: true},
+		{name: "decorated TLS with lost write acknowledgement", decorateTLS: true, writeThrough: true},
 		{name: "external TLS with no observable progress"},
 		{name: "STARTTLS with lost write acknowledgement", startTLS: true, writeThrough: true},
 		{name: "STARTTLS with zero transport progress", startTLS: true, wantNotTerminated: true},
+		{name: "STARTTLS inside TLS with lost write acknowledgement", startTLS: true, nestedTLS: true, writeThrough: true},
+		{name: "STARTTLS inside decorated TLS with lost write acknowledgement", startTLS: true, nestedTLS: true, decorateTLS: true, writeThrough: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			local, peer := net.Pipe()
@@ -65,19 +70,33 @@ func TestClientDataCloseTLSWriteError(t *testing.T) {
 			peerDone := make(chan error, 1)
 			go func() {
 				defer peer.Close()
-				peerDone <- receiveDataTLSWriteTest(peer, serverConfig, test.startTLS, wantTerminator)
+				serverConn := peer
+				if test.nestedTLS {
+					serverConn = tls.Server(serverConn, serverConfig)
+				}
+				peerDone <- receiveDataTLSWriteTest(serverConn, serverConfig, test.startTLS, wantTerminator)
 			}()
 
 			transport := &dataTLSWriteConn{Conn: local, writeThrough: test.writeThrough}
+			var conn net.Conn = transport
+			if test.nestedTLS || !test.startTLS {
+				conn = tls.Client(conn, clientConfig)
+			} else {
+				// The fault injector reports exactly what the raw pipe accepted.
+				conn = &sentCounter{Conn: conn}
+			}
+			if test.decorateTLS {
+				conn = &quitTLSDecorator{Conn: conn}
+			}
 			var client *Client
 			if test.startTLS {
 				var err error
-				client, err = NewClientStartTLS(transport, clientConfig)
+				client, err = NewClientStartTLS(conn, clientConfig)
 				if err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				client = NewClient(tls.Client(transport, clientConfig))
+				client = NewClient(conn)
 			}
 			data := startClientDataForTest(t, client)
 			if _, err := io.WriteString(data, "message\r\n"); err != nil {

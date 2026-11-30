@@ -384,7 +384,7 @@ func startClientDataForFlushTest(t *testing.T, wire interface {
 		Reader: strings.NewReader("220 hello\r\n250 hello\r\n250 sender\r\n250 recipient\r\n354 send data\r\n250 stored\r\n"),
 		Writer: wire,
 	}}
-	client := NewClient(conn)
+	client := NewClient(&sentCounter{Conn: conn})
 	t.Cleanup(func() { _ = client.Abort() })
 	data := startClientDataForTest(t, client)
 	wire.Reset()
