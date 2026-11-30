@@ -5,6 +5,7 @@
 package smtp
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -12,10 +13,13 @@ import (
 	"io"
 	"net"
 	"net/textproto"
+	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-sasl"
@@ -44,6 +48,10 @@ type Client struct {
 
 	quitMode quitMode // once QUIT is unsafe, it stays unsafe
 	dataOpen bool     // DATA stream not closed yet, so QUIT would land in the message
+
+	// sent tracks raw transport writes when the client can observe them.
+	sent                *sentCounter
+	splitDataTerminator bool
 
 	// Time to wait for command responses (this includes 3xx reply to DATA).
 	CommandTimeout time.Duration
@@ -168,6 +176,45 @@ func NewClientStartTLSWithName(conn net.Conn, tlsConfig *tls.Config, localName s
 // server's EHLO reply does not offer STARTTLS.
 var ErrSTARTTLSUnsupported = errors.New("smtp: server doesn't support STARTTLS")
 
+// ErrDataNotTerminated matches (errors.Is) a DATA flush or close error when
+// the client can determine that the complete terminator could not have been
+// sent. The server cannot have accepted the message, so it is safe to send
+// again. An error that could have sent the complete terminator leaves
+// delivery indeterminate.
+var ErrDataNotTerminated = errors.New("smtp: DATA terminator not sent")
+
+// dataNotTerminatedError keeps the underlying error's message and chain.
+type dataNotTerminatedError struct{ err error }
+
+func (e *dataNotTerminatedError) Error() string        { return e.err.Error() }
+func (e *dataNotTerminatedError) Unwrap() error        { return e.err }
+func (e *dataNotTerminatedError) Is(target error) bool { return target == ErrDataNotTerminated }
+
+// dataNotTerminatedNetError preserves the net.Error methods for callers that
+// check timeouts directly on the returned error.
+type dataNotTerminatedNetError struct {
+	dataNotTerminatedError
+	netErr net.Error
+}
+
+func (e *dataNotTerminatedNetError) Timeout() bool   { return e.netErr.Timeout() }
+func (e *dataNotTerminatedNetError) Temporary() bool { return e.netErr.Temporary() }
+
+type dataNotTerminatedTimeoutError struct{ dataNotTerminatedError }
+
+func (e *dataNotTerminatedTimeoutError) Timeout() bool { return os.IsTimeout(e.err) }
+
+func markDataNotTerminated(err error) error {
+	wrapped := dataNotTerminatedError{err: err}
+	if netErr, ok := err.(net.Error); ok {
+		return &dataNotTerminatedNetError{dataNotTerminatedError: wrapped, netErr: netErr}
+	}
+	if _, ok := err.(interface{ Timeout() bool }); ok || os.IsTimeout(err) {
+		return &dataNotTerminatedTimeoutError{dataNotTerminatedError: wrapped}
+	}
+	return &wrapped
+}
+
 // defaultQuitTimeout caps Quit when QuitTimeout is not set explicitly and
 // CommandTimeout is larger.
 const defaultQuitTimeout = 10 * time.Second
@@ -255,6 +302,65 @@ func NewClientLMTP(conn net.Conn) *Client {
 	return c
 }
 
+// sentCounter counts transport bytes before any debug write. When the client
+// starts TLS, the counter sits below TLS so it sees writes of whole records
+// even if crypto/tls reports zero plaintext bytes on error.
+type sentCounter struct {
+	net.Conn
+	bytes atomic.Uint64
+}
+
+func (s *sentCounter) Write(p []byte) (int, error) {
+	n, err := s.Conn.Write(p)
+	s.bytes.Add(uint64(n))
+	return n, err
+}
+
+// net.Pipe exposes its raw endpoints as net.Conn. Obtain their concrete type
+// from the constructor so a wrapper around a pipe does not qualify as raw.
+var pipeConnType = func() reflect.Type {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	return reflect.TypeOf(a)
+}()
+
+// rawSentCounter recognizes connections whose Write count reflects raw
+// transport progress. An arbitrary net.Conn can hide TLS or another layer
+// that reports no progress after sending bytes.
+func rawSentCounter(conn net.Conn) *sentCounter {
+	switch conn := conn.(type) {
+	case *sentCounter:
+		return conn
+	case *net.TCPConn, *net.UnixConn:
+		return &sentCounter{Conn: conn}
+	}
+	if reflect.TypeOf(conn) == pipeConnType {
+		return &sentCounter{Conn: conn}
+	}
+	return nil
+}
+
+type clientDataWriter struct {
+	client *Client
+	w      io.Writer
+}
+
+func (w clientDataWriter) Write(p []byte) (int, error) {
+	if !w.client.splitDataTerminator || !bytes.HasSuffix(p, []byte(".\r\n")) {
+		return w.w.Write(p)
+	}
+	// The final CRLF completes DATA. On opaque transports, write it
+	// separately so a failure before attempting it is safe to retry.
+	prefix, ending := p[:len(p)-2], p[len(p)-2:]
+	n, err := w.w.Write(prefix)
+	if err != nil {
+		return n, markDataNotTerminated(err)
+	}
+	m, err := w.w.Write(ending)
+	return n + m, err
+}
+
 // setConn sets the underlying network connection for the client.
 func (c *Client) setConn(conn net.Conn) {
 	c.conn = conn
@@ -269,7 +375,18 @@ func (c *Client) setConn(conn net.Conn) {
 	}
 
 	r = io.TeeReader(r, clientDebugWriter{c})
+	if tc, ok := conn.(*tls.Conn); ok {
+		c.sent, _ = tc.NetConn().(*sentCounter)
+	} else {
+		c.sent = rawSentCounter(conn)
+		if c.sent != nil {
+			w = c.sent
+		}
+	}
 	w = io.MultiWriter(w, clientDebugWriter{c})
+	if c.sent == nil {
+		w = clientDataWriter{client: c, w: w}
+	}
 
 	rwc := struct {
 		io.Reader
@@ -511,7 +628,11 @@ func (c *Client) startTLS(config *tls.Config) error {
 	if testHookStartTLS != nil {
 		testHookStartTLS(config)
 	}
-	c.setConn(tls.Client(c.conn, config))
+	transport := c.conn
+	if counter := rawSentCounter(transport); counter != nil {
+		transport = counter
+	}
+	c.setConn(tls.Client(transport, config))
 	c.didHello = false
 	return nil
 }
@@ -798,6 +919,21 @@ func (cmd *DataCommand) Write(b []byte) (int, error) {
 	return cmd.wc.Write(b)
 }
 
+// Flush sends buffered message data without terminating the DATA command.
+// Subsequent writes continue the same dot-encoded stream. If Flush fails,
+// abort the session: Close will return the same error without sending the
+// terminator. The error matches ErrDataNotTerminated.
+func (cmd *DataCommand) Flush() error {
+	if cmd.closeErr != nil {
+		return cmd.closeErr
+	}
+
+	if err := cmd.client.text.W.Flush(); err != nil {
+		cmd.closeErr = markDataNotTerminated(err)
+	}
+	return cmd.closeErr
+}
+
 // Close implements io.Closer.
 func (cmd *DataCommand) Close() error {
 	var err error
@@ -882,7 +1018,24 @@ func (cmd *DataCommand) close() error {
 		return cmd.closeErr
 	}
 
-	if err := cmd.wc.Close(); err != nil {
+	// Send the buffered body before the terminator is written, so a failure
+	// can tell whether any of the terminator left.
+	if err := cmd.client.text.W.Flush(); err != nil {
+		cmd.closeErr = markDataNotTerminated(err)
+		return cmd.closeErr
+	}
+	counter := cmd.client.sent
+	var sent uint64
+	if counter != nil {
+		sent = counter.bytes.Load()
+	}
+	cmd.client.splitDataTerminator = counter == nil
+	err := cmd.wc.Close()
+	cmd.client.splitDataTerminator = false
+	if err != nil {
+		if counter != nil && counter.bytes.Load() == sent {
+			err = markDataNotTerminated(err)
+		}
 		cmd.closeErr = err
 		return err
 	}
@@ -1238,8 +1391,12 @@ func (c *Client) closeWithoutQuit(deadline time.Time) error {
 func (c *Client) closeAfterQuit(deadline time.Time) error {
 	if tc, ok := c.conn.(*tls.Conn); ok && tc.CloseWrite() == nil {
 		// Some peers wait for transport EOF before closing their own side.
-		if transport, ok := tc.NetConn().(interface{ CloseWrite() error }); ok {
-			_ = transport.CloseWrite()
+		transport := tc.NetConn()
+		if counter, ok := transport.(*sentCounter); ok {
+			transport = counter.Conn
+		}
+		if cw, ok := transport.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
 		if drainDeadline := time.Now().Add(time.Second); drainDeadline.Before(deadline) {
 			deadline = drainDeadline

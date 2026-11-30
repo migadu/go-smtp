@@ -206,6 +206,233 @@ func (f faker) SetDeadline(time.Time) error      { return nil }
 func (f faker) SetReadDeadline(time.Time) error  { return nil }
 func (f faker) SetWriteDeadline(time.Time) error { return nil }
 
+func TestClientDataFlush(t *testing.T) {
+	var wire bytes.Buffer
+	data := startClientDataForFlushTest(t, &wire)
+
+	if _, err := io.WriteString(data, "line\n.leading dot\r"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := wire.String(), "line\r\n..leading dot\r"; got != want {
+		t.Fatalf("wire after Flush = %q, want %q", got, want)
+	}
+
+	// Flushing leaves both the DATA command and the partial CRLF open.
+	if _, err := io.WriteString(data, "\nlast line"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := data.CloseWithResponse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := resp.StatusText, "stored"; got != want {
+		t.Errorf("reply = %q, want %q", got, want)
+	}
+	if err := data.Flush(); err == nil {
+		t.Error("Flush on closed DATA unexpectedly succeeded")
+	}
+	if got, want := wire.String(), "line\r\n..leading dot\r\nlast line\r\n.\r\n"; got != want {
+		t.Errorf("wire after Close = %q, want %q", got, want)
+	}
+}
+
+type dataFlushTestWriter struct {
+	bytes.Buffer
+	failWith error
+	// lostAck writes the bytes and then reports failWith, as a transport
+	// that lost the acknowledgement of a write that went out.
+	lostAck  bool
+	attempts []string
+}
+
+func (w *dataFlushTestWriter) Write(p []byte) (int, error) {
+	if w.failWith != nil {
+		w.attempts = append(w.attempts, string(p))
+		if w.lostAck {
+			n, _ := w.Buffer.Write(p)
+			return n, w.failWith
+		}
+		return 0, w.failWith
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestClientDataFlushErrorDoesNotSendTerminator(t *testing.T) {
+	wire := &dataFlushTestWriter{}
+	data := startClientDataForFlushTest(t, wire)
+	if _, err := io.WriteString(data, "message\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	wire.failWith = errors.New("transport write failed")
+
+	if err := data.Flush(); !errors.Is(err, wire.failWith) || !errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("Flush error = %v, want %v matching ErrDataNotTerminated", err, wire.failWith)
+	}
+	if _, err := data.CloseWithResponse(); !errors.Is(err, wire.failWith) || !errors.Is(err, ErrDataNotTerminated) {
+		t.Errorf("CloseWithResponse error = %v, want %v matching ErrDataNotTerminated", err, wire.failWith)
+	}
+	if err := data.Flush(); !errors.Is(err, wire.failWith) {
+		t.Errorf("repeated Flush error = %v, want %v", err, wire.failWith)
+	}
+	if got, want := wire.attempts, []string{"message\r\n"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("transport write attempts = %q, want %q", got, want)
+	}
+}
+
+// Close sends a buffered body before the terminator. When that body write
+// fails, the terminator was never written.
+func TestClientDataCloseBodyFailureIsNotTerminated(t *testing.T) {
+	wire := &dataFlushTestWriter{}
+	data := startClientDataForFlushTest(t, wire)
+	if _, err := io.WriteString(data, "message\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	wire.failWith = errors.New("transport write failed")
+
+	if _, err := data.CloseWithResponse(); !errors.Is(err, wire.failWith) || !errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("CloseWithResponse error = %v, want %v matching ErrDataNotTerminated", err, wire.failWith)
+	}
+	if got, want := wire.attempts, []string{"message\r\n"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("transport write attempts = %q, want %q", got, want)
+	}
+}
+
+// After a flushed body, a terminator write that the connection did not
+// accept at all leaves the message unterminated.
+func TestClientDataCloseTerminatorNotSent(t *testing.T) {
+	wire := &dataFlushTestWriter{}
+	data := startClientDataForFlushTest(t, wire)
+	if _, err := io.WriteString(data, "message\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	wire.failWith = errors.New("transport write failed")
+
+	_, err := data.CloseWithResponse()
+	if !errors.Is(err, wire.failWith) || !errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("CloseWithResponse error = %v, want %v matching ErrDataNotTerminated", err, wire.failWith)
+	}
+	if got, want := err.Error(), wire.failWith.Error(); got != want {
+		t.Errorf("error text = %q, want the transport's %q", got, want)
+	}
+	if got, want := wire.attempts, []string{".\r\n"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("transport write attempts = %q, want %q", got, want)
+	}
+}
+
+func TestClientDataCloseOpaqueTerminatorStallIsRetryable(t *testing.T) {
+	wire := &dataFlushTestWriter{}
+	client, started, err := NewClientStartTLSIfOfferedWithName(dataFlushTestConn(wire), nil, "localhost")
+	if err != nil || started {
+		t.Fatalf("client setup = %t, %v, want plaintext success", started, err)
+	}
+	t.Cleanup(func() { _ = client.Abort() })
+	data := startClientDataForTest(t, client)
+	if _, err := io.WriteString(data, "message"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	wire.failWith = errors.New("transport write stalled")
+	_, err = data.CloseWithResponse()
+	if !errors.Is(err, wire.failWith) || !errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("CloseWithResponse = %v, want %v matching ErrDataNotTerminated", err, wire.failWith)
+	}
+	if got, want := wire.attempts, []string{"\r\n."}; !reflect.DeepEqual(got, want) {
+		t.Errorf("transport write attempts = %q, want %q", got, want)
+	}
+}
+
+// A terminator write that reports an error after the bytes went out may
+// have reached the server, so it must not claim the message unterminated.
+func TestClientDataCloseLostTerminatorAckIsIndeterminate(t *testing.T) {
+	wire := &dataFlushTestWriter{}
+	data := startClientDataForFlushTest(t, wire)
+	if _, err := io.WriteString(data, "message\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	wire.failWith = errors.New("acknowledgement lost")
+	wire.lostAck = true
+
+	_, err := data.CloseWithResponse()
+	if !errors.Is(err, wire.failWith) {
+		t.Fatalf("CloseWithResponse error = %v, want %v", err, wire.failWith)
+	}
+	if errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("CloseWithResponse error %v matches ErrDataNotTerminated after the terminator was written", err)
+	}
+	if got, want := wire.String(), "message\r\n.\r\n"; got != want {
+		t.Errorf("wire = %q, want %q", got, want)
+	}
+}
+
+func TestClientDataCloseDebugErrorAfterTerminatorIsIndeterminate(t *testing.T) {
+	var wire bytes.Buffer
+	data := startClientDataForFlushTest(t, &wire)
+	if _, err := io.WriteString(data, "message\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	debugErr := errors.New("debug log unavailable")
+	data.client.DebugWriter = &dataFlushTestWriter{failWith: debugErr}
+	_, err := data.CloseWithResponse()
+	if got, want := wire.String(), "message\r\n.\r\n"; got != want {
+		t.Fatalf("wire = %q, want %q", got, want)
+	}
+	if !errors.Is(err, debugErr) || errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("CloseWithResponse = %v, want %v without ErrDataNotTerminated", err, debugErr)
+	}
+}
+
+func startClientDataForFlushTest(t *testing.T, wire interface {
+	io.Writer
+	Reset()
+}) *DataCommand {
+	t.Helper()
+	client := NewClient(&sentCounter{Conn: dataFlushTestConn(wire)})
+	t.Cleanup(func() { _ = client.Abort() })
+	data := startClientDataForTest(t, client)
+	wire.Reset()
+	return data
+}
+
+func dataFlushTestConn(wire io.Writer) net.Conn {
+	return faker{struct {
+		io.Reader
+		io.Writer
+	}{
+		Reader: strings.NewReader("220 hello\r\n250 hello\r\n250 sender\r\n250 recipient\r\n354 send data\r\n250 stored\r\n"),
+		Writer: wire,
+	}}
+}
+
+func startClientDataForTest(t *testing.T, client *Client) *DataCommand {
+	t.Helper()
+	if err := client.Mail("sender@example.com", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Rcpt("recipient@example.com", nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := client.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
 func TestBasic(t *testing.T) {
 	server := strings.Join(strings.Split(basicServer, "\n"), "\r\n")
 	client := strings.Join(strings.Split(basicClient, "\n"), "\r\n")
