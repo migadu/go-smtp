@@ -351,6 +351,27 @@ func TestClientDataCloseLostTerminatorAckIsIndeterminate(t *testing.T) {
 	}
 }
 
+func TestClientDataCloseDebugErrorAfterTerminatorIsIndeterminate(t *testing.T) {
+	var wire bytes.Buffer
+	data := startClientDataForFlushTest(t, &wire)
+	if _, err := io.WriteString(data, "message\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	debugErr := errors.New("debug log unavailable")
+	data.client.DebugWriter = &dataFlushTestWriter{failWith: debugErr}
+	_, err := data.CloseWithResponse()
+	if got, want := wire.String(), "message\r\n.\r\n"; got != want {
+		t.Fatalf("wire = %q, want %q", got, want)
+	}
+	if !errors.Is(err, debugErr) || errors.Is(err, ErrDataNotTerminated) {
+		t.Fatalf("CloseWithResponse = %v, want %v without ErrDataNotTerminated", err, debugErr)
+	}
+}
+
 func startClientDataForFlushTest(t *testing.T, wire interface {
 	io.Writer
 	Reset()
@@ -365,6 +386,13 @@ func startClientDataForFlushTest(t *testing.T, wire interface {
 	}}
 	client := NewClient(conn)
 	t.Cleanup(func() { _ = client.Abort() })
+	data := startClientDataForTest(t, client)
+	wire.Reset()
+	return data
+}
+
+func startClientDataForTest(t *testing.T, client *Client) *DataCommand {
+	t.Helper()
 	if err := client.Mail("sender@example.com", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +403,6 @@ func startClientDataForFlushTest(t *testing.T, wire interface {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire.Reset()
 	return data
 }
 

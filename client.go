@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-sasl"
@@ -45,9 +46,9 @@ type Client struct {
 	quitMode quitMode // once QUIT is unsafe, it stays unsafe
 	dataOpen bool     // DATA stream not closed yet, so QUIT would land in the message
 
-	// sent counts the bytes the connection has accepted, so a failed DATA
-	// close can tell whether any of the terminating "." left.
-	sent int64
+	// sent tracks transport writes. It is nil for TLS connections whose
+	// underlying writes the client cannot observe.
+	sent *sentCounter
 
 	// Time to wait for command responses (this includes 3xx reply to DATA).
 	CommandTimeout time.Duration
@@ -125,6 +126,9 @@ func DialStartTLS(addr string, tlsConfig *tls.Config) (*Client, error) {
 
 // NewClient returns a new Client using an existing connection and host as a
 // server name to be used when authenticating.
+// Pass an existing TLS connection directly as a *tls.Conn so the client
+// can account for TLS writes that obscure transport progress. Other
+// connections must report transport progress in their Write byte count.
 func NewClient(conn net.Conn) *Client {
 	c := &Client{
 		localName: "localhost",
@@ -172,11 +176,12 @@ func NewClientStartTLSWithName(conn net.Conn, tlsConfig *tls.Config, localName s
 // server's EHLO reply does not offer STARTTLS.
 var ErrSTARTTLSUnsupported = errors.New("smtp: server doesn't support STARTTLS")
 
-// ErrDataNotTerminated matches (errors.Is) an error from closing or flushing
-// a DATA command when none of the terminating "." reached the connection.
-// The server cannot have accepted the message, so it is safe to send again.
-// Any other error from closing DATA may follow a terminator the server
-// received.
+// ErrDataNotTerminated matches (errors.Is) a DATA flush or close error when
+// the client can determine that no terminator bytes were sent. The server
+// cannot have accepted the message, so it is safe to send again.
+// A terminator write may fail after sending bytes, including through TLS
+// when the underlying writes cannot be observed. See NewClient for the
+// transport write count requirements.
 var ErrDataNotTerminated = errors.New("smtp: DATA terminator not sent")
 
 // dataNotTerminatedError keeps the underlying error's message and chain.
@@ -273,16 +278,17 @@ func NewClientLMTP(conn net.Conn) *Client {
 	return c
 }
 
-// sentCounter counts the bytes written to the connection. io.MultiWriter
-// reports the connection's own count when its write fails.
+// sentCounter counts transport bytes before any debug write. When the client
+// starts TLS, the counter sits below TLS so it sees writes of whole records
+// even if crypto/tls reports zero plaintext bytes on error.
 type sentCounter struct {
-	w io.Writer
-	c *Client
+	net.Conn
+	bytes atomic.Uint64
 }
 
 func (s *sentCounter) Write(p []byte) (int, error) {
-	n, err := s.w.Write(p)
-	s.c.sent += int64(n)
+	n, err := s.Conn.Write(p)
+	s.bytes.Add(uint64(n))
 	return n, err
 }
 
@@ -300,7 +306,13 @@ func (c *Client) setConn(conn net.Conn) {
 	}
 
 	r = io.TeeReader(r, clientDebugWriter{c})
-	w = &sentCounter{w: io.MultiWriter(w, clientDebugWriter{c}), c: c}
+	if tc, ok := conn.(*tls.Conn); ok {
+		c.sent, _ = tc.NetConn().(*sentCounter)
+	} else {
+		c.sent = &sentCounter{Conn: conn}
+		w = c.sent
+	}
+	w = io.MultiWriter(w, clientDebugWriter{c})
 
 	rwc := struct {
 		io.Reader
@@ -542,7 +554,7 @@ func (c *Client) startTLS(config *tls.Config) error {
 	if testHookStartTLS != nil {
 		testHookStartTLS(config)
 	}
-	c.setConn(tls.Client(c.conn, config))
+	c.setConn(tls.Client(&sentCounter{Conn: c.conn}, config))
 	c.didHello = false
 	return nil
 }
@@ -934,9 +946,13 @@ func (cmd *DataCommand) close() error {
 		cmd.closeErr = &dataNotTerminatedError{err}
 		return cmd.closeErr
 	}
-	sent := cmd.client.sent
+	counter := cmd.client.sent
+	var sent uint64
+	if counter != nil {
+		sent = counter.bytes.Load()
+	}
 	if err := cmd.wc.Close(); err != nil {
-		if cmd.client.sent == sent {
+		if counter != nil && counter.bytes.Load() == sent {
 			err = &dataNotTerminatedError{err}
 		}
 		cmd.closeErr = err
@@ -1294,8 +1310,12 @@ func (c *Client) closeWithoutQuit(deadline time.Time) error {
 func (c *Client) closeAfterQuit(deadline time.Time) error {
 	if tc, ok := c.conn.(*tls.Conn); ok && tc.CloseWrite() == nil {
 		// Some peers wait for transport EOF before closing their own side.
-		if transport, ok := tc.NetConn().(interface{ CloseWrite() error }); ok {
-			_ = transport.CloseWrite()
+		transport := tc.NetConn()
+		if counter, ok := transport.(*sentCounter); ok {
+			transport = counter.Conn
+		}
+		if cw, ok := transport.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
 		if drainDeadline := time.Now().Add(time.Second); drainDeadline.Before(deadline) {
 			deadline = drainDeadline
