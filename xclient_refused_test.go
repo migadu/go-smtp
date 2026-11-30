@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // refusingXCLIENTSession refuses an XCLIENT command that carries LOGIN, a check go-smtp does

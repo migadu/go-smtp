@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 func readGreetingReply(t *testing.T, scanner *bufio.Scanner, code string) {

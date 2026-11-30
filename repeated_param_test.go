@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // A MAIL or RCPT parameter given twice is a syntax error, 501 5.5.4. RFC 6152

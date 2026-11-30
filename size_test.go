@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // RFC 1870 section 3 gives the SIZE parameter of MAIL as

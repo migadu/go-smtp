@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // generateTestCert builds an ephemeral self-signed certificate for STARTTLS
