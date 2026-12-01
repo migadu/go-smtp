@@ -250,7 +250,7 @@ func (c *Client) endAfterSetupError(err error) {
 }
 
 func initStartTLS(c *Client, tlsConfig *tls.Config) error {
-	started, err := c.startTLSIfOffered(tlsConfig)
+	started, err := c.startTLSIfOffered(tlsConfig, nil)
 	if err == nil && !started {
 		return ErrSTARTTLSUnsupported
 	}
@@ -268,12 +268,22 @@ func initStartTLS(c *Client, tlsConfig *tls.Config) error {
 // I/O. To complete them before using the session, call Hello(localName) and
 // check its error. TLSConnectionState reports whether the handshake completed.
 func NewClientStartTLSIfOfferedWithName(conn net.Conn, tlsConfig *tls.Config, localName string) (c *Client, started bool, err error) {
+	return NewClientStartTLSIfOfferedWithFallback(conn, tlsConfig, localName, nil)
+}
+
+// NewClientStartTLSIfOfferedWithFallback behaves like
+// NewClientStartTLSIfOfferedWithName. If the STARTTLS command receives a
+// complete 454 reply, allowFallback may return true to keep the greeted
+// plaintext client on the original connection, with started set to false.
+// A nil callback declines fallback. Connections that accepted STARTTLS and
+// failures outside the STARTTLS command never call allowFallback.
+func NewClientStartTLSIfOfferedWithFallback(conn net.Conn, tlsConfig *tls.Config, localName string, allowFallback func(*SMTPError) bool) (c *Client, started bool, err error) {
 	c = NewClient(conn)
 	if err := c.SetLocalName(localName); err != nil {
 		c.Close()
 		return nil, false, err
 	}
-	started, err = c.startTLSIfOffered(tlsConfig)
+	started, err = c.startTLSIfOffered(tlsConfig, allowFallback)
 	if err != nil {
 		c.endAfterSetupError(err)
 		return nil, false, err
@@ -281,7 +291,7 @@ func NewClientStartTLSIfOfferedWithName(conn net.Conn, tlsConfig *tls.Config, lo
 	return c, started, nil
 }
 
-func (c *Client) startTLSIfOffered(tlsConfig *tls.Config) (bool, error) {
+func (c *Client) startTLSIfOffered(tlsConfig *tls.Config, allowFallback func(*SMTPError) bool) (bool, error) {
 	if err := c.hello(); err != nil {
 		return false, err
 	}
@@ -289,6 +299,11 @@ func (c *Client) startTLSIfOffered(tlsConfig *tls.Config) (bool, error) {
 		return false, nil
 	}
 	if err := c.startTLS(tlsConfig); err != nil {
+		var reply *SMTPError
+		if allowFallback != nil && c.quitMode == quitSendCommand && errors.As(err, &reply) &&
+			reply.Code == 454 && allowFallback(reply) {
+			return false, nil
+		}
 		return false, err
 	}
 	return true, nil

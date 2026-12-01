@@ -107,3 +107,47 @@ func TestNewClientStartTLSIfOfferedSetupErrorsMatchStrictConstructor(t *testing.
 		})
 	}
 }
+
+func TestNewClientStartTLSIfOfferedFallbackIsOnlyForCompleteSTARTTLS454(t *testing.T) {
+	const greet = "220 hello\n250-mx.example\n250-8BITMIME\n250 STARTTLS\n"
+	for _, tc := range []struct {
+		name, replies, commands string
+		allow, called, usable   bool
+	}{
+		{"454 accepted", greet + "454 4.7.0 TLS unavailable\n250 sender ok\n221 bye\n", "EHLO sender.example\nSTARTTLS\nMAIL FROM:<a@sender.example> BODY=8BITMIME\nQUIT\n", true, true, true},
+		{"454 declined", greet + "454 4.7.0 TLS unavailable\n221 bye\n", "EHLO sender.example\nSTARTTLS\nQUIT\n", false, true, false},
+		{"502", greet + "502 unsupported\n221 bye\n", "EHLO sender.example\nSTARTTLS\nQUIT\n", true, false, false},
+		{"421", greet + "421 closing\n", "EHLO sender.example\nSTARTTLS\n", true, false, false},
+		{"454 greeting", "454 unavailable\n221 bye\n", "QUIT\n", true, false, false},
+		{"454 EHLO", "220 hello\n454 unavailable\n221 bye\n", "EHLO sender.example\nQUIT\n", true, false, false},
+		{"truncated multiline 454", greet + "454-TLS unavailable\n", "EHLO sender.example\nSTARTTLS\n", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newStartTLSScriptConn(tc.replies)
+			called := false
+			client, started, err := NewClientStartTLSIfOfferedWithFallback(conn, nil, "sender.example", func(reply *SMTPError) bool {
+				called = true
+				if reply.Code != 454 || reply.EnhancedCode != (EnhancedCode{4, 7, 0}) || reply.Message != "TLS unavailable" {
+					t.Fatalf("unexpected fallback reply: %+v", reply)
+				}
+				return tc.allow
+			})
+			if called != tc.called || started || tc.usable != (err == nil && client != nil && !conn.closed) {
+				t.Fatalf("constructor = %v, %v, %v; closed = %t, callback = %t", client, started, err, conn.closed, called)
+			}
+			if tc.usable {
+				if err := client.Mail("a@sender.example", nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := client.Quit(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || client != nil || !conn.closed {
+				t.Fatal("failure must return no client and close the transport")
+			}
+			if got := conn.commands(); got != tc.commands {
+				t.Fatalf("SMTP commands = %q, want %q", got, tc.commands)
+			}
+		})
+	}
+}
