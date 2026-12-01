@@ -159,11 +159,12 @@ func TestNewClientStartTLSIfOfferedFallbackCallbackUnwindEndsSession(t *testing.
 	const replies = "220 hello\n250-mx.example\n250 STARTTLS\n454 4.7.0 TLS unavailable\n221 bye\n"
 	const commands = "EHLO sender.example\nSTARTTLS\nQUIT\n"
 	for _, tc := range []struct {
-		name   string
-		unwind func()
+		name          string
+		unwind        func()
+		wantRecovered interface{}
 	}{
-		{"panic", func() { panic("policy failure") }},
-		{"Goexit", runtime.Goexit},
+		{"panic", func() { panic("policy failure") }, "policy failure"},
+		{"Goexit", runtime.Goexit, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := newStartTLSScriptConn(replies)
@@ -183,8 +184,8 @@ func TestNewClientStartTLSIfOfferedFallbackCallbackUnwindEndsSession(t *testing.
 			if returned {
 				t.Fatal("constructor returned after the callback unwound")
 			}
-			if tc.name == "panic" && recovered != "policy failure" {
-				t.Fatalf("recovered %v, want the callback's panic", recovered)
+			if recovered != tc.wantRecovered {
+				t.Fatalf("recovered %v, want %v", recovered, tc.wantRecovered)
 			}
 			if !conn.closed {
 				t.Fatal("transport left open after the callback unwound")

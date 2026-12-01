@@ -283,11 +283,11 @@ func NewClientStartTLSIfOfferedWithName(conn net.Conn, tlsConfig *tls.Config, lo
 // plaintext session with this peer.
 //
 // allowFallback runs before the constructor returns. If it panics or calls
-// runtime.Goexit, the session ends as if allowFallback had returned false and
-// the panic continues.
+// runtime.Goexit, the session ends as if allowFallback had returned false
+// before unwinding continues.
 //
-// After a fallback, Extension("STARTTLS") still reports true, because the
-// server advertised it. Calling StartTLS on that client sends STARTTLS again.
+// After a fallback, Extension("STARTTLS") still reports true because the
+// server advertised it, while TLSConnectionState reports false.
 func NewClientStartTLSIfOfferedWithFallback(conn net.Conn, tlsConfig *tls.Config, localName string, allowFallback func(*SMTPError) bool) (c *Client, started bool, err error) {
 	c = NewClient(conn)
 	if err := c.SetLocalName(localName); err != nil {
