@@ -1,6 +1,9 @@
 package smtp
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func TestNewClientStartTLSIfOfferedKeepsPlaintextSession(t *testing.T) {
 	for _, tc := range []struct {
@@ -149,5 +152,61 @@ func TestNewClientStartTLSIfOfferedFallbackIsOnlyForCompleteSTARTTLS454(t *testi
 				t.Fatalf("SMTP commands = %q, want %q", got, tc.commands)
 			}
 		})
+	}
+}
+
+func TestNewClientStartTLSIfOfferedFallbackCallbackUnwindEndsSession(t *testing.T) {
+	const replies = "220 hello\n250-mx.example\n250 STARTTLS\n454 4.7.0 TLS unavailable\n221 bye\n"
+	const commands = "EHLO sender.example\nSTARTTLS\nQUIT\n"
+	for _, tc := range []struct {
+		name   string
+		unwind func()
+	}{
+		{"panic", func() { panic("policy failure") }},
+		{"Goexit", runtime.Goexit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newStartTLSScriptConn(replies)
+			var recovered interface{}
+			returned := false
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer func() { recovered = recover() }()
+				NewClientStartTLSIfOfferedWithFallback(conn, nil, "sender.example", func(*SMTPError) bool {
+					tc.unwind()
+					return true
+				})
+				returned = true
+			}()
+			<-done
+			if returned {
+				t.Fatal("constructor returned after the callback unwound")
+			}
+			if tc.name == "panic" && recovered != "policy failure" {
+				t.Fatalf("recovered %v, want the callback's panic", recovered)
+			}
+			if !conn.closed {
+				t.Fatal("transport left open after the callback unwound")
+			}
+			if got := conn.commands(); got != commands {
+				t.Fatalf("SMTP commands = %q, want %q", got, commands)
+			}
+		})
+	}
+}
+
+func TestNewClientStartTLSIfOfferedFallbackKeepsAdvertisedSTARTTLS(t *testing.T) {
+	conn := newStartTLSScriptConn("220 hello\n250-mx.example\n250 STARTTLS\n454 4.7.0 TLS unavailable\n")
+	c, started, err := NewClientStartTLSIfOfferedWithFallback(conn, nil, "sender.example", func(*SMTPError) bool { return true })
+	if err != nil || started || c == nil {
+		t.Fatalf("constructor = %v, %v, %v; want a plaintext client", c, started, err)
+	}
+	defer c.Close()
+	if ok, _ := c.Extension("STARTTLS"); !ok {
+		t.Fatal("fallback hid the server's STARTTLS advertisement")
+	}
+	if _, ok := c.TLSConnectionState(); ok {
+		t.Fatal("plaintext client reports a TLS connection")
 	}
 }

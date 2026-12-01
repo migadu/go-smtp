@@ -277,6 +277,17 @@ func NewClientStartTLSIfOfferedWithName(conn net.Conn, tlsConfig *tls.Config, lo
 // plaintext client on the original connection, with started set to false.
 // A nil callback declines fallback. Connections that accepted STARTTLS and
 // failures outside the STARTTLS command never call allowFallback.
+//
+// The 454 reply arrives in plaintext, so an on-path attacker can forge it to
+// keep the session unencrypted. Return true only when local policy accepts a
+// plaintext session with this peer.
+//
+// allowFallback runs before the constructor returns. If it panics or calls
+// runtime.Goexit, the session ends as if allowFallback had returned false and
+// the panic continues.
+//
+// After a fallback, Extension("STARTTLS") still reports true, because the
+// server advertised it. Calling StartTLS on that client sends STARTTLS again.
 func NewClientStartTLSIfOfferedWithFallback(conn net.Conn, tlsConfig *tls.Config, localName string, allowFallback func(*SMTPError) bool) (c *Client, started bool, err error) {
 	c = NewClient(conn)
 	if err := c.SetLocalName(localName); err != nil {
@@ -299,14 +310,31 @@ func (c *Client) startTLSIfOffered(tlsConfig *tls.Config, allowFallback func(*SM
 		return false, nil
 	}
 	if err := c.startTLS(tlsConfig); err != nil {
+		// readResponse leaves the session at a command boundary after a
+		// complete 454, so the plaintext client stays usable.
 		var reply *SMTPError
-		if allowFallback != nil && c.quitMode == quitSendCommand && errors.As(err, &reply) &&
-			reply.Code == 454 && allowFallback(reply) {
+		if allowFallback != nil && errors.As(err, &reply) && reply.Code == 454 &&
+			c.callAllowFallback(allowFallback, reply) {
 			return false, nil
 		}
 		return false, err
 	}
 	return true, nil
+}
+
+// callAllowFallback runs allowFallback and, if it panics or calls
+// runtime.Goexit, ends the session the way a declined fallback would before
+// the unwinding continues.
+func (c *Client) callAllowFallback(allowFallback func(*SMTPError) bool, reply *SMTPError) bool {
+	returned := false
+	defer func() {
+		if !returned {
+			c.endAfterSetupError(reply)
+		}
+	}()
+	allow := allowFallback(reply)
+	returned = true
+	return allow
 }
 
 // NewClientLMTP returns a new LMTP Client (as defined in RFC 2033) using an
